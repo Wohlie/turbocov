@@ -14,7 +14,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                php-version: [ '8.4', '8.5', '8.6' ]
+                php-version: [ '8.3', '8.4', '8.5', '8.6' ]
                 build: [ turbocov, pcov ]
                 arch: [ x86_64, arm64 ]
                 thread-safety: [ nts, zts ]
@@ -46,7 +46,7 @@ jobs:
                 run: dev/build-in-place.sh ${{ matrix.build }}
                 env:
                     # The tests that load PCOV, Xdebug and parallel
-                    EXPECT_SKIPS: ${{ matrix.build == 'turbocov' && matrix.php-version == '8.6' && '3' || '0' }}
+                    EXPECT_SKIPS: ${{ matrix.build == 'turbocov' && matrix.php-version == '8.6' && '4' || '0' }}
 
     clang:
         name: PHP ${{ matrix.php-version }} built with Clang${{ matrix.arch == 'arm64' && ', arm64' || '' }}
@@ -55,9 +55,12 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                php-version: [ 8.4.27, 8.5.12, 8.6.0 ]
+                php-version: [ 8.3.37, 8.4.27, 8.5.12, 8.6.0 ]
                 arch: [ x86_64, arm64 ]
                 include:
+                    -
+                        php-version: 8.3.37
+                        sha256: 0237af84478b7a7649d3964153f1b8653d622550b846f56d63062de683fb86bb
                     -
                         php-version: 8.4.27
                         sha256: dcf93923b0e38e0d5252b25b796520b5a47761a08b3488b6d0b5d1115764d3f0
@@ -106,7 +109,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                php-version: [ 8.5.12, 8.6.0 ]
+                php-version: [ 8.3.37, 8.5.12, 8.6.0 ]
                 build: [ turbocov, pcov ]
                 arch: [ x86_64, arm64 ]
                 exclude:
@@ -114,6 +117,9 @@ jobs:
                         build: pcov
                         arch: arm64
                 include:
+                    -
+                        php-version: 8.3.37
+                        sha256: 0237af84478b7a7649d3964153f1b8653d622550b846f56d63062de683fb86bb
                     -
                         php-version: 8.5.12
                         sha256: 08bc2eba2a588654ade1357174aa646b761556c862dda0678345ee29ed481209
@@ -172,6 +178,16 @@ jobs:
                     # PCOV and Xdebug are not in this PHP build
                     EXPECT_SKIPS: ${{ matrix.build == 'turbocov' && '2' || '0' }}
                     RUN_TESTS_FLAGS: --asan
+            -
+                # turbocov changes the opcode handlers of each file that PHP compiles. The tests of PHP show when that changes what PHP does.
+                name: Run the tests of PHP without and with turbocov
+                if: matrix.build == 'turbocov'
+                run: |
+                    export PATH="/opt/php/bin:$PATH"
+                    dev/php-src-tests.sh ${{ matrix.php-version }} ${{ matrix.sha256 }}
+                env:
+                    # turbocov does not free its tables at the end of the process. A later change does that.
+                    ASAN_OPTIONS: detect_leaks=0
 
     macos:
         name: PHP ${{ matrix.php-version }}, turbocov, macOS arm64
@@ -179,7 +195,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                php-version: [ '8.4', '8.5', '8.6' ]
+                php-version: [ '8.3', '8.4', '8.5', '8.6' ]
         steps:
             -
                 name: Checkout code
@@ -203,6 +219,9 @@ jobs:
             fail-fast: false
             matrix:
                 include:
+                    -
+                        php-version: 8.3.37
+                        sha256: 0237af84478b7a7649d3964153f1b8653d622550b846f56d63062de683fb86bb
                     -
                         php-version: 8.5.12
                         sha256: 08bc2eba2a588654ade1357174aa646b761556c862dda0678345ee29ed481209

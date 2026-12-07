@@ -79,6 +79,7 @@ static void tc_debug_units(zval *units, tc_file *file)
 			tc_debug_visit(units, &seen, file, &function->op_array);
 		} ZEND_HASH_FOREACH_END();
 
+#if PHP_VERSION_ID >= 80400
 		if (ce->num_hooked_props) {
 			zend_property_info *property;
 
@@ -92,6 +93,7 @@ static void tc_debug_units(zval *units, tc_file *file)
 				}
 			} ZEND_HASH_FOREACH_END();
 		}
+#endif
 	} ZEND_HASH_FOREACH_END();
 
 	/* The code of a file outside of all functions, and the closures in it, are in no table. */
@@ -145,6 +147,7 @@ PHP_NAMED_FUNCTION(tc_function_get_status)
 	add_assoc_long(return_value, "installed_probes", (zend_long) tc_stat_probes);
 	add_assoc_long(return_value, "fired_probes", (zend_long) tc_stat_fires);
 	add_assoc_long(return_value, "jump_table_files", (zend_long) tc_stat_jump_table_files);
+	add_assoc_long(return_value, "live_units", tc_installed ? (zend_long) zend_hash_num_elements(&tc_units) : 0);
 }
 /* }}} */
 

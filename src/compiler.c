@@ -17,12 +17,15 @@ static zend_op_array *(*tc_orig_compile_string)(zend_string *source_string, cons
 
 void tc_fill_ignored_opcodes(void)
 {
-	/* The list of PCOV, so that both drivers report the same executable lines. */
+	/*
+	 * The list of PCOV without VERIFY_RETURN_TYPE, FAST_CALL and DECLARE_ANON_CLASS. These three can throw or jump away
+	 * before the next opcode of their line runs. Their line always has one more opcode, thus the executable lines are the same as in PCOV.
+	 */
 	static const uint8_t ignored[] = {
-		ZEND_NOP, ZEND_OP_DATA, ZEND_FE_FREE, ZEND_FREE, ZEND_ASSERT_CHECK, ZEND_VERIFY_RETURN_TYPE,
+		ZEND_NOP, ZEND_OP_DATA, ZEND_FE_FREE, ZEND_FREE, ZEND_ASSERT_CHECK,
 		ZEND_RECV, ZEND_RECV_INIT, ZEND_RECV_VARIADIC, ZEND_SEND_VAL, ZEND_SEND_VAR_EX, ZEND_SEND_REF,
 		ZEND_SEND_UNPACK, ZEND_DECLARE_CONST, ZEND_DECLARE_CLASS, ZEND_DECLARE_CLASS_DELAYED,
-		ZEND_DECLARE_FUNCTION, ZEND_DECLARE_ANON_CLASS, ZEND_FAST_RET, ZEND_FAST_CALL, ZEND_TICKS,
+		ZEND_DECLARE_FUNCTION, ZEND_FAST_RET, ZEND_TICKS,
 		ZEND_EXT_STMT, ZEND_EXT_FCALL_BEGIN, ZEND_EXT_FCALL_END, ZEND_EXT_NOP, ZEND_BIND_GLOBAL,
 	};
 
@@ -39,12 +42,13 @@ void tc_fill_ignored_opcodes(void)
 		/* Before PHP 8.5 the compiler also makes BOOL from "X == true" and BOOL_NOT from "X == false", where the token is after the expression. */
 		ZEND_BOOL, ZEND_BOOL_NOT,
 #endif
-		ZEND_RETURN, ZEND_RETURN_BY_REF, ZEND_GENERATOR_RETURN,
+		ZEND_VERIFY_RETURN_TYPE, ZEND_RETURN, ZEND_RETURN_BY_REF, ZEND_GENERATOR_RETURN,
 		ZEND_INIT_ARRAY, ZEND_ADD_ARRAY_ELEMENT, ZEND_ADD_ARRAY_UNPACK, ZEND_FETCH_LIST_R,
 		ZEND_SEND_VAL_EX, ZEND_SEND_VAR_NO_REF, ZEND_SEND_VAR_NO_REF_EX,
 	};
 	static const uint8_t second_operand[] = {
 		ZEND_ADD, ZEND_SUB, ZEND_DIV, ZEND_MOD, ZEND_SL, ZEND_SR, ZEND_CONCAT, ZEND_POW,
+		ZEND_INIT_DYNAMIC_CALL, ZEND_INIT_METHOD_CALL, ZEND_INIT_STATIC_METHOD_CALL,
 	};
 
 	for (size_t i = 0; i < sizeof(ignored); i++) {
@@ -211,6 +215,7 @@ static tc_unit *tc_install_probes(zend_op_array *op_array, tc_file *file)
 	unit->opcodes = op_array->opcodes;
 	unit->file = file;
 	unit->last = op_array->last;
+	unit->shared = op_array->refcount == NULL;
 	unit->index = pecalloc(op_array->last, sizeof(uint32_t), 1);
 	unit->probes = pecalloc(op_array->last, sizeof(tc_probe), 1);
 
@@ -305,7 +310,7 @@ static tc_unit *tc_install_probes(zend_op_array *op_array, tc_file *file)
  * pass_two() gave every opcode the ZEND_USER_OPCODE handler, because all user opcode handlers are registered.
  * This function runs while no handler is registered, thus zend_vm_set_opcode_handler() restores the real handlers.
  */
-static void tc_process_op_array(zend_op_array *op_array)
+void tc_process_op_array(zend_op_array *op_array)
 {
 	tc_file *file;
 	tc_unit *unit = NULL;
@@ -340,6 +345,8 @@ static void tc_process_op_array(zend_op_array *op_array)
 	for (uint32_t i = 0; i < op_array->num_dynamic_func_defs; i++) {
 		tc_process_op_array(op_array->dynamic_func_defs[i]);
 	}
+
+	tc_process_op_array_closures(op_array);
 }
 
 /*
@@ -348,13 +355,23 @@ static void tc_process_op_array(zend_op_array *op_array)
  */
 bool tc_adopt_op_array(zend_op_array *op_array, const zend_op *opline)
 {
-	if (!tc_active || opline < op_array->opcodes || opline >= op_array->opcodes + op_array->last) {
+	/* After a second thread started, the owner thread comes here for each opcode of new code. This read keeps the lock off that path. */
+	if (!tc_active || tc_second_thread || opline < op_array->opcodes || opline >= op_array->opcodes + op_array->last) {
+		return false;
+	}
+
+	tc_threads_lock();
+
+	if (tc_second_thread) {
+		tc_threads_unlock();
+
 		return false;
 	}
 
 	tc_unregister_handlers();
 	tc_process_op_array(op_array);
 	tc_register_handlers();
+	tc_threads_unlock();
 
 	return true;
 }
@@ -373,6 +390,7 @@ static void tc_process_class(zend_class_entry *ce)
 		}
 	} ZEND_HASH_FOREACH_END();
 
+#if PHP_VERSION_ID >= 80400
 	if (ce->num_hooked_props > 0) {
 		zend_property_info *property;
 
@@ -388,6 +406,9 @@ static void tc_process_class(zend_class_entry *ce)
 			}
 		} ZEND_HASH_FOREACH_END();
 	}
+#endif
+
+	tc_process_class_closures(ce);
 }
 
 static void tc_after_compile(zend_op_array *main_op_array, uint32_t first_function, uint32_t first_class)
@@ -497,32 +518,56 @@ static zend_op_array *tc_compile_string(zend_string *source_string, const char *
 	return op_array;
 }
 
-/* The engine calls this function after it freed the opcodes. Only the address is still valid. */
-void tc_op_array_dtor(zend_op_array *op_array)
+/* A unit with recorded hits stays until the next clear, because collect needs its lines. */
+static void tc_unit_retire(tc_unit *unit)
 {
-	tc_unit *unit = op_array->reserved[tc_slot];
-
-	if ((uintptr_t) unit <= (uintptr_t) TC_NO_PROBES) {
-		return;
-	}
-
-	/* ext-parallel copies op arrays to its threads together with the slot. The unit belongs to the owner thread. */
-	if (!tc_thread_is_owner()) {
-		return;
-	}
-
-	op_array->reserved[tc_slot] = NULL;
-
-	if (tc_active) {
-		zend_hash_index_del(&tc_units, (zend_ulong) (uintptr_t) unit->opcodes);
-	}
-
 	unit->opcodes = NULL;
 
-	/* A unit with recorded hits stays until the next clear, because collect needs its lines. */
 	if (unit->pending == 0) {
 		tc_unit_free(unit);
 	}
+}
+
+/*
+ * The engine calls this function one time for each opcode array, after it freed the opcodes. Only the address is still valid.
+ * The op array that comes here is the last copy. It can be a copy that has no unit in its slot:
+ * a closure object that adopted the code gets the unit, and the op array that the closure came from does not.
+ * Thus the address finds the unit, and not the slot.
+ */
+void tc_op_array_dtor(zend_op_array *op_array)
+{
+	zend_ulong key = (zend_ulong) (uintptr_t) op_array->opcodes;
+	tc_unit *unit;
+
+	/* ext-parallel destroys its copies of the op arrays on its threads. The table belongs to the owner thread. */
+	if (!tc_installed || !tc_thread_is_owner()) {
+		return;
+	}
+
+	unit = zend_hash_index_find_ptr(&tc_units, key);
+
+	if (unit) {
+		zend_hash_index_del(&tc_units, key);
+		tc_unit_retire(unit);
+	}
+}
+
+/*
+ * The engine does not call the destructor for each op array: at the end of a request it can discard the memory of all of them at once.
+ * This function runs after that. The opcodes of each unit that is still in the table are gone.
+ * Code in the shared memory of OPcache is the exception. It stays, and its slot keeps the unit.
+ */
+void tc_units_purge(void)
+{
+	tc_unit *unit;
+
+	ZEND_HASH_FOREACH_PTR(&tc_units, unit) {
+		if (!unit->shared) {
+			tc_unit_retire(unit);
+		}
+	} ZEND_HASH_FOREACH_END();
+
+	zend_hash_clean(&tc_units);
 }
 
 /*
@@ -533,6 +578,7 @@ void tc_install(void)
 {
 	zend_op probe_op;
 
+	zend_hash_init(&tc_units, 256, NULL, NULL, 1);
 	tc_register_handlers();
 
 	/* While the handlers are registered, every opcode gets the ZEND_USER_OPCODE handler. This is the value that a probe needs. */
@@ -551,7 +597,6 @@ void tc_install(void)
 void tc_compiler_activate(void)
 {
 	zend_hash_init(&tc_files, 256, NULL, tc_files_dtor, 1);
-	zend_hash_init(&tc_units, 256, NULL, NULL, 1);
 
 	/*
 	 * A switch with a jump table does not run the comparison of each case. PCOV turns jump tables off too.
@@ -560,8 +605,15 @@ void tc_compiler_activate(void)
 	CG(compiler_options) |= ZEND_COMPILE_NO_JUMPTABLES;
 }
 
+/* The table of units stays: the engine destroys the op arrays after this point, and their destructor needs the table. */
 void tc_compiler_deactivate(void)
 {
-	zend_hash_destroy(&tc_units);
 	zend_hash_destroy(&tc_files);
+}
+
+void tc_uninstall(void)
+{
+	tc_unregister_handlers();
+	zend_hash_destroy(&tc_units);
+	tc_installed = false;
 }

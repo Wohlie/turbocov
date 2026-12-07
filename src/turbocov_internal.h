@@ -21,8 +21,8 @@
 
 #include "php_turbocov.h"
 
-#if PHP_VERSION_ID < 80400
-# error "turbocov needs PHP 8.4 or later"
+#if PHP_VERSION_ID < 80300
+# error "turbocov needs PHP 8.3 or later"
 #endif
 
 /* PHP 8.6 removed INI_BOOL(), INI_INT() and INI_STR(). These are the names that PHP 8.6 gives instead. */
@@ -87,6 +87,7 @@ typedef struct _tc_unit {
 	tc_probe *probes;
 	uint32_t count;
 	uint32_t pending; /* number of references from tc_hits and tc_strays */
+	bool shared; /* the opcodes are in the shared memory of OPcache, and the engine never destroys them */
 } tc_unit;
 
 typedef struct _tc_ref {
@@ -140,10 +141,22 @@ TC_LOCAL extern zend_ulong tc_stat_jump_table_files;
 
 TC_LOCAL void tc_fill_ignored_opcodes(void);
 TC_LOCAL void tc_install(void);
+TC_LOCAL void tc_uninstall(void);
+TC_LOCAL void tc_units_purge(void);
 TC_LOCAL void tc_compiler_activate(void);
 TC_LOCAL void tc_compiler_deactivate(void);
+TC_LOCAL void tc_process_op_array(zend_op_array *op_array);
 TC_LOCAL bool tc_adopt_op_array(zend_op_array *op_array, const zend_op *opline);
 TC_LOCAL void tc_op_array_dtor(zend_op_array *op_array);
+
+/* const_closures.c: the closures in the constant expressions of an op array or of a class */
+#if PHP_VERSION_ID >= 80500
+TC_LOCAL void tc_process_op_array_closures(zend_op_array *op_array);
+TC_LOCAL void tc_process_class_closures(zend_class_entry *ce);
+#else
+# define tc_process_op_array_closures(op_array)
+# define tc_process_class_closures(ce)
+#endif
 
 /* paths.c: the settings that select the files */
 TC_LOCAL void tc_paths_activate(void);
